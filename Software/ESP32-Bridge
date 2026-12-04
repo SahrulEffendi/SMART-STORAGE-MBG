@@ -1,0 +1,483 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+
+// ==================================================
+// MBG SMART STORAGE - ESP32 BRIDGE (RS485 STATUS)
+// ==================================================
+
+// WIFI
+const char* WIFI_SSID = "ssid";
+const char* WIFI_PASS = "pw";
+
+// NETLIFY API
+const char* SERVER_URL =
+  "https://dash-mbg-pens.netlify.app/.netlify/functions/ldr";
+
+// UART ESP32 - ARDUINO MEGA (harus sama dengan kabel fisik)
+//   ESP32 GPIO16 (RX2) <- Mega TX2 (pin 16)
+//   ESP32 GPIO17 (TX2) -> Mega RX2 (pin 17)
+#define RX2_PIN   16
+#define TX2_PIN   17
+#define UART_BAUD 9600          // harus sama dengan Serial2.begin() di Mega
+
+// INTERVAL
+const unsigned long SEND_INTERVAL          = 10000;
+const unsigned long WIFI_RETRY_INTERVAL    = 10000;
+const unsigned long MEGA_TIMEOUT           = 10000;  // Mega kirim tiap 2 detik
+const unsigned long PING_INTERVAL          = 5000;
+const unsigned long STATUS_REPORT_INTERVAL = 5000;   // Lapor status ke Mega tiap 5 detik
+const uint16_t      HTTP_TIMEOUT_MS        = 5000;   // Maks 5 detik agar tidak memblokir UART
+
+// ==================================================
+// GLOBAL VARIABLES
+// ==================================================
+
+String receivedLine     = "";
+String latestLine       = "";
+String pendingEventLine = "";   // baris telemetri yang membawa event NFC
+
+bool hasMegaData      = false;
+bool wifiWasConnected = false;
+int  lastHttpCode     = 0;
+
+unsigned long lastSend         = 0;
+unsigned long lastWiFiAttempt  = 0;
+unsigned long lastMegaData     = 0;
+unsigned long lastPing         = 0;
+unsigned long lastStatusReport = 0;
+
+String previousAcc = "NONE";
+String previousUID = "-";
+
+// ==================================================
+// HELPERS
+// ==================================================
+
+String jsonEscape(String value) {
+  String output = "";
+
+  for (unsigned int i = 0; i < value.length(); i++) {
+    char c = value[i];
+
+    if (c == '\"') output += "\\\"";
+    else if (c == '\\') output += "\\\\";
+    else if (c == '\n') output += "\\n";
+    else if (c == '\r') output += "\\r";
+    else if (c == '\t') output += "\\t";
+    else if ((uint8_t)c >= 32) output += c;
+  }
+
+  return output;
+}
+
+String getValue(const String& line, const String& key) {
+  String searchKey = key + ":";
+
+  int start = line.indexOf(searchKey);
+  if (start < 0) return "null";
+
+  start += searchKey.length();
+
+  int end = line.indexOf('|', start);
+
+  String value = (end < 0) ? line.substring(start) : line.substring(start, end);
+  value.trim();
+
+  if (value.length() == 0) return "null";
+  return value;
+}
+
+// Hanya angka (boleh '-' dan '.') supaya JSON tidak rusak
+bool isNumeric(const String& s) {
+  if (s.length() == 0) return false;
+
+  bool hasDigit = false;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c >= '0' && c <= '9') hasDigit = true;
+    else if (c != '-' && c != '.') return false;
+  }
+  return hasDigit;
+}
+
+bool megaOnline() {
+  if (!hasMegaData) return false;
+  return (millis() - lastMegaData <= MEGA_TIMEOUT);
+}
+
+// ==================================================
+// KIRIM STATUS KONEKSI ESP32 KE MEGA -> RS485 (TERA TERM)
+// ==================================================
+
+void sendStatusToMega() {
+  String statusMsg = "ESP_STATUS:";
+
+  if (WiFi.status() != WL_CONNECTED) {
+    statusMsg += "NO_WIFI";
+  } else if (lastHttpCode >= 200 && lastHttpCode < 300) {
+    statusMsg += "ONLINE|IP:" + WiFi.localIP().toString() + "|HTTP:" + String(lastHttpCode);
+  } else if (lastHttpCode == 0) {
+    statusMsg += "WIFI_OK_WAIT_POST|IP:" + WiFi.localIP().toString();
+  } else {
+    statusMsg += "WIFI_OK_CLOUD_ERR|IP:" + WiFi.localIP().toString() + "|HTTP:" + String(lastHttpCode);
+  }
+
+  // Konfirmasi bahwa kabel Mega TX2 -> ESP32 RX2 juga aktif menerima data
+  statusMsg += megaOnline() ? "|UART_RX:OK" : "|UART_RX:NO_DATA";
+
+  Serial2.println(statusMsg);
+  lastStatusReport = millis();
+}
+
+// ==================================================
+// WIFI (NON-BLOCKING)
+// ==================================================
+
+void wifiService() {
+  bool connected = (WiFi.status() == WL_CONNECTED);
+
+  if (connected && !wifiWasConnected) {
+    Serial.print("[WIFI] Connected! IP: ");
+    Serial.println(WiFi.localIP());
+    sendStatusToMega();
+  } else if (!connected && wifiWasConnected) {
+    Serial.println("[WIFI] Connection lost.");
+    sendStatusToMega();
+  }
+  wifiWasConnected = connected;
+
+  if (!connected && millis() - lastWiFiAttempt >= WIFI_RETRY_INTERVAL) {
+    lastWiFiAttempt = millis();
+    Serial.println("[WIFI] Connecting...");
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+  }
+}
+
+// ==================================================
+// BUILD JSON PAYLOAD
+// ==================================================
+
+String buildJSON(const String& src) {
+
+  bool mega = megaOnline();
+
+  String json = "{";
+
+  if (mega) {
+
+    String temp = getValue(src, "T");
+    String hum  = getValue(src, "H");
+    String mq1  = getValue(src, "MQ1");
+    String mq2  = getValue(src, "MQ2");
+
+    String s1ok = getValue(src, "S1OK");
+    String s2ok = getValue(src, "S2OK");
+
+    String acc = getValue(src, "ACC");
+    String uid = getValue(src, "UID");
+
+    if (temp == "null") temp = "0";
+    if (hum  == "null") hum  = "0";
+    if (mq1  == "null") mq1  = "0";
+    if (mq2  == "null") mq2  = "0";
+
+    if (acc == "null") acc = "NONE";
+    if (uid == "null") uid = "-";
+
+    bool slave1 = (s1ok == "1");
+    bool slave2 = (s2ok == "1");
+
+    json += "\"temperature\":" + temp + ",";
+    json += "\"humidity\":" + hum + ",";
+    json += "\"mq1\":" + mq1 + ",";
+    json += "\"mq2\":" + mq2 + ",";
+
+    json += "\"access_status\":\"" + jsonEscape(acc) + "\",";
+    json += "\"access_uid\":\"" + jsonEscape(uid) + "\",";
+    json += "\"card_uid\":\"" + jsonEscape(uid) + "\",";
+    json += "\"slave1_online\":" + String(slave1 ? "true" : "false") + ",";
+    json += "\"slave2_online\":" + String(slave2 ? "true" : "false") + ",";
+
+    json += "\"slave1\":{";
+    json += "\"temperature\":" + (slave1 ? temp : String("0")) + ",";
+    json += "\"humidity\":" + (slave1 ? hum : String("0"));
+    json += "},";
+
+    json += "\"slave2\":{";
+    json += "\"temperature\":" + (slave2 ? temp : String("0")) + ",";
+    json += "\"humidity\":" + (slave2 ? hum : String("0"));
+    json += "},";
+
+    json += "\"devices\":{";
+    json += "\"mega\":true,";
+    json += "\"slave1\":" + String(slave1 ? "true" : "false") + ",";
+    json += "\"slave2\":" + String(slave2 ? "true" : "false");
+    json += "}";
+
+  } else {
+
+    json += "\"temperature\":0,";
+    json += "\"humidity\":0,";
+    json += "\"mq1\":0,";
+    json += "\"mq2\":0,";
+
+    json += "\"access_status\":\"NONE\",";
+    json += "\"access_uid\":\"-\",";
+    json += "\"card_uid\":\"-\",";
+    json += "\"slave1_online\":false,";
+    json += "\"slave2_online\":false,";
+
+    json += "\"slave1\":{\"temperature\":0,\"humidity\":0},";
+    json += "\"slave2\":{\"temperature\":0,\"humidity\":0},";
+
+    json += "\"devices\":{";
+    json += "\"mega\":false,";
+    json += "\"slave1\":false,";
+    json += "\"slave2\":false";
+    json += "}";
+  }
+
+  json += "}";
+
+  return json;
+}
+
+// ==================================================
+// SEND DATA TO NETLIFY
+// ==================================================
+
+bool sendToCloud(const String& json) {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    lastHttpCode = -100;
+    Serial.println("[HTTP] WiFi belum terhubung, skip.");
+    sendStatusToMega();
+    return false;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();                       // development only
+  client.setTimeout(HTTP_TIMEOUT_MS / 1000);  // detik
+
+  HTTPClient http;
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+
+  if (!http.begin(client, SERVER_URL)) {
+    lastHttpCode = -101;
+    Serial.println("[HTTP] Cannot open Netlify URL.");
+    sendStatusToMega();
+    return false;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("User-Agent", "ESP32-MBG-Storage");
+
+  Serial.println("\n[POST] Sending data to Netlify:");
+  Serial.println(json);
+
+  int statusCode = http.POST(json);
+  lastHttpCode = statusCode;
+
+  String response = "";
+  if (statusCode > 0) response = http.getString();
+
+  bool success = (statusCode >= 200 && statusCode < 300);
+
+  if (success) {
+    Serial.print("[HTTP OK] Status: ");
+    Serial.println(statusCode);
+    Serial.println("[RESPONSE] " + response);
+
+    // Ambil baris pertama saja
+    response.trim();
+    int nl = response.indexOf('\n');
+    if (nl > 0) response = response.substring(0, nl);
+    response.trim();
+
+    // Teruskan perintah cloud -> Mega
+    if (response.length() > 0 && response.length() < 64 &&
+        (response.startsWith("TAP_NFC") || response.startsWith("NFC_"))) {
+      Serial.println("[BRIDGE] Forwarding cloud command: " + response);
+      Serial2.println(response);
+    }
+
+  } else {
+    Serial.print("[HTTP FAIL] Status: ");
+    Serial.println(statusCode);
+
+    if (statusCode < 0) Serial.println(http.errorToString(statusCode));
+    else Serial.println(response);
+  }
+
+  http.end();
+  sendStatusToMega(); // Langsung laporkan hasil POST terbaru ke Mega -> RS485
+  return success;
+}
+
+// ==================================================
+// PROCESS DATA FROM ARDUINO MEGA
+// ==================================================
+
+void processMegaLine(String line) {
+
+  line.trim();
+  if (line.length() == 0) return;
+
+  // Balas PING_ESP dari Mega / Tera Term RS485 dengan status lengkap ESP32
+  if (line.indexOf("PING_ESP") >= 0) {
+    Serial.println("[UART] PING_ESP diterima -> kirim status ke Mega");
+    sendStatusToMega();
+    return;
+  }
+
+  // Balasan PING dari Mega -> bukti jalur UART OK
+  if (line.startsWith("PONG")) {
+    Serial.println("[UART] " + line + "  (jalur ESP <-> Mega OK)");
+    return;
+  }
+
+  int tIndex = line.indexOf("T:");
+  if (tIndex < 0) {
+    Serial.println("[UART] Baris tidak dikenal: " + line);
+    return;
+  }
+
+  line = line.substring(tIndex);
+
+  String temp = getValue(line, "T");
+  String hum  = getValue(line, "H");
+  String mq1  = getValue(line, "MQ1");
+  String mq2  = getValue(line, "MQ2");
+
+  if (!isNumeric(temp) || !isNumeric(hum) ||
+      !isNumeric(mq1)  || !isNumeric(mq2)) {
+    Serial.println("[UART] Frame tidak valid: " + line);
+    return;
+  }
+
+  latestLine    = line;
+  hasMegaData   = true;
+  lastMegaData  = millis();
+
+  String acc = getValue(line, "ACC");
+  String uid = getValue(line, "UID");
+
+  Serial.println("\n[UART] MEGA ONLINE");
+  Serial.println("Temperature: " + temp + " C | Humidity: " + hum +
+                 " % | MQ1: " + mq1 + " | MQ2: " + mq2);
+  Serial.println("ACC: " + acc + " | UID: " + uid);
+
+  // NFC event: jangan kirim HTTP di sini, tandai saja
+  if (acc != "null" && acc != "NONE" &&
+      (acc != previousAcc || uid != previousUID)) {
+    Serial.println("\n[NFC EVENT] New card event detected!");
+    pendingEventLine = line;
+  }
+
+  if (acc == "NONE" || acc == "null") {
+    previousAcc = "NONE";
+    previousUID = "-";
+  } else {
+    previousAcc = acc;
+    previousUID = uid;
+  }
+}
+
+// ==================================================
+// UART RECEIVE (NON-BLOCKING)
+// ==================================================
+
+void readMega() {
+  while (Serial2.available() > 0) {
+
+    char c = (char)Serial2.read();
+
+    if (c == '\n') {
+      processMegaLine(receivedLine);
+      receivedLine = "";
+    }
+    else if (c >= 32 && c <= 126) {           // buang karakter noise
+      if (receivedLine.length() < 250) receivedLine += c;
+      else receivedLine = "";
+    }
+  }
+}
+
+// ==================================================
+// SETUP
+// ==================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  // Buffer RX diperbesar & harus dipanggil SEBELUM begin()
+  Serial2.setRxBufferSize(1024);
+  Serial2.begin(UART_BAUD, SERIAL_8N1, RX2_PIN, TX2_PIN);
+  Serial2.setTimeout(100);
+
+  Serial.println("\n========================================");
+  Serial.println("     MBG SMART STORAGE - ESP32 BRIDGE");
+  Serial.println("========================================");
+  Serial.println("[UART] RX2: GPIO" + String(RX2_PIN) + " | TX2: GPIO" + String(TX2_PIN) +
+                 " | Baud: " + String(UART_BAUD));
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  lastWiFiAttempt = millis() - WIFI_RETRY_INTERVAL;  // langsung connect di loop pertama
+
+  lastSend = millis();
+  sendStatusToMega(); // Lapor awal ke Mega saat ESP32 menyala
+}
+
+// ==================================================
+// MAIN LOOP
+// ==================================================
+
+void loop() {
+
+  wifiService();
+
+  // 1) UART selalu dibaca duluan
+  readMega();
+
+  // 2) Kirim ke cloud: event NFC prioritas, lalu periodik
+  if (pendingEventLine.length() > 0) {
+    String eventLine = pendingEventLine;
+    pendingEventLine = "";
+
+    sendToCloud(buildJSON(eventLine));
+    lastSend = millis();   // diset walau gagal -> tidak ada retry beruntun
+  }
+  else if (millis() - lastSend >= SEND_INTERVAL) {
+    sendToCloud(buildJSON(latestLine));
+    lastSend = millis();   // diset walau gagal -> tidak ada retry beruntun
+  }
+
+  // 3) Lapor status koneksi ESP32 secara berkala ke Mega -> RS485
+  if (millis() - lastStatusReport >= STATUS_REPORT_INTERVAL) {
+    sendStatusToMega();
+  }
+
+  // 4) Kalau Mega belum terdeteksi, PING supaya kelihatan jalur UART hidup
+  if (!megaOnline() && millis() - lastPing >= PING_INTERVAL) {
+    lastPing = millis();
+    Serial.println("[UART] Mega belum terdeteksi -> kirim PING");
+    Serial2.println("PING");
+  }
+
+  // 5) Perintah dari Serial Monitor PC -> Mega
+  if (Serial.available() > 0) {
+    String command = Serial.readStringUntil('\n');
+    command.trim();
+
+    if (command.length() > 0) {
+      Serial.println("[PC CMD] " + command);
+      Serial2.println(command);
+    }
+  }
+}
